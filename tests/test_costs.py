@@ -333,6 +333,34 @@ class TestSupportedModelPricingCoverage:
         ), f"{model}@{provider} lacks output price"
 
 
+class TestRegisteredClaudePrices:
+    """The Claude prices unillm registers itself, as Anthropic lists them."""
+
+    def test_sonnet_5_at_its_standard_rate(self):
+        """$2/M input and $10/M output, the increase to $3/$15 having been cancelled."""
+        cost = compute_cost(
+            "claude-sonnet-5@anthropic",
+            prompt_tokens=1000,
+            completion_tokens=1000,
+        )
+        assert cost == pytest.approx(1000 * 2e-6 + 1000 * 1e-5, rel=1e-12)
+
+    def test_opus_5_cache_reads_and_writes(self):
+        """$0.50/M reads, $6.25/M five-minute writes and $10/M one-hour writes."""
+        cost = compute_cost(
+            "claude-opus-5@anthropic",
+            prompt_tokens=3000,
+            completion_tokens=0,
+            cached_tokens=1000,
+            cache_write_tokens=2000,
+            cache_write_5m_tokens=1000,
+        )
+        assert cost == pytest.approx(
+            1000 * 5e-7 + 1000 * 6.25e-6 + 1000 * 1e-5,
+            rel=1e-12,
+        )
+
+
 class TestTieredLongContextPricing:
     """Tests for tiered pricing when prompts exceed a token threshold.
 

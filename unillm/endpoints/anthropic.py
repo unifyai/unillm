@@ -88,7 +88,9 @@ register_litellm_model_info(
             "output_cost_per_token": 25.00 / 1_000_000,
         },
         # Claude Opus 5: 1M context by default (no beta header), adaptive
-        # thinking with effort control, same $5/$25 rates as Opus 4.8.
+        # thinking with effort control, same rates as Opus 4.8. The cache
+        # rates are set here because the cost map bundled with LiteLLM has no
+        # entry for the model.
         "anthropic/claude-opus-5": {
             "litellm_provider": provider,
             "mode": "chat",
@@ -96,6 +98,9 @@ register_litellm_model_info(
             "max_output_tokens": 128_000,
             "input_cost_per_token": 5.00 / 1_000_000,
             "output_cost_per_token": 25.00 / 1_000_000,
+            "cache_creation_input_token_cost": 6.25 / 1_000_000,
+            "cache_creation_input_token_cost_above_1hr": 10.00 / 1_000_000,
+            "cache_read_input_token_cost": 0.50 / 1_000_000,
         },
         # Claude Fable 5: 1M context by default (no beta header), adaptive
         # thinking is the only thinking mode.
@@ -108,15 +113,15 @@ register_litellm_model_info(
             "output_cost_per_token": 50.00 / 1_000_000,
         },
         # Claude Sonnet 5: 1M context by default, adaptive thinking on by
-        # default. Registered at the standard $3/$15 rate that applies from
-        # September 1, 2026 (an intro $2/$10 rate runs until August 31).
+        # default. $2/$10 is its standard rate: the increase to $3/$15
+        # announced for September 1, 2026 was cancelled.
         "anthropic/claude-sonnet-5": {
             "litellm_provider": provider,
             "mode": "chat",
             "max_input_tokens": 1_000_000,
             "max_output_tokens": 128_000,
-            "input_cost_per_token": 3.00 / 1_000_000,
-            "output_cost_per_token": 15.00 / 1_000_000,
+            "input_cost_per_token": 2.00 / 1_000_000,
+            "output_cost_per_token": 10.00 / 1_000_000,
         },
     },
 )
