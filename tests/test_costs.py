@@ -563,7 +563,7 @@ class TestCacheWritePricing:
         )
 
     def test_priced_from_the_bundled_map(self):
-        """Claude Opus 4.8 writes at $6.25/M against $5/M plain input."""
+        """Claude Opus 4.8 writes for an hour at $10/M against $5/M plain input."""
         usage = litellm.Usage(
             prompt_tokens=1000,
             completion_tokens=0,
@@ -572,7 +572,129 @@ class TestCacheWritePricing:
         assert compute_full_cost_from_usage(
             "claude-4.8-opus@anthropic",
             usage,
-        ) == pytest.approx(1000 * 6.25e-6, rel=1e-12)
+        ) == pytest.approx(1000 * 1e-5, rel=1e-12)
+
+
+class TestCacheWriteTTL:
+    """Each cache write is billed at the rate of the TTL it was written with.
+
+    Claude bills a one-hour write at 2x input and a five-minute write at
+    1.25x, which LiteLLM keeps as ``cache_creation_input_token_cost_above_1hr``
+    and ``cache_creation_input_token_cost``. Anthropic's usage splits the
+    writes by TTL; writes reported without the split are one-hour writes, the
+    TTL of every breakpoint unillm places. Each case prices a 1,000-token
+    prompt: 600 read from cache, 300 written to it, 100 plain.
+    """
+
+    MODEL = "fake-claude-model"
+    RATES = {
+        "input_cost_per_token": 1e-6,
+        "output_cost_per_token": 2e-6,
+        "cache_read_input_token_cost": 1e-7,
+        "cache_creation_input_token_cost": 1.25e-6,
+        "cache_creation_input_token_cost_above_1hr": 2e-6,
+    }
+    UNWRITTEN = 100 * 1e-6 + 600 * 1e-7 + 10 * 2e-6
+
+    @pytest.fixture
+    def rates(self):
+        rates = dict(self.RATES)
+        with patch("unillm.costs._get_model_info", return_value=rates):
+            yield rates
+
+    @staticmethod
+    def anthropic_usage(five_minute: int, one_hour: int) -> litellm.Usage:
+        """An Anthropic reply's usage, as LiteLLM maps it."""
+        return litellm.AnthropicConfig().calculate_usage(
+            usage_object={
+                "input_tokens": 100,
+                "cache_read_input_tokens": 600,
+                "cache_creation_input_tokens": five_minute + one_hour,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": five_minute,
+                    "ephemeral_1h_input_tokens": one_hour,
+                },
+                "output_tokens": 10,
+            },
+            reasoning_content=None,
+        )
+
+    def assert_priced(self, usage, expected: float) -> None:
+        assert compute_full_cost_from_usage(self.MODEL, usage) == pytest.approx(
+            expected,
+            rel=1e-12,
+        )
+        assert compute_cost_from_response(
+            self.MODEL,
+            {"usage": usage},
+        ) == pytest.approx(expected, rel=1e-12)
+
+    def test_one_hour_writes(self, rates):
+        self.assert_priced(
+            self.anthropic_usage(five_minute=0, one_hour=300),
+            self.UNWRITTEN + 300 * 2e-6,
+        )
+
+    def test_five_minute_writes(self, rates):
+        """A caller's own five-minute breakpoint is billed at 1.25x input."""
+        self.assert_priced(
+            self.anthropic_usage(five_minute=300, one_hour=0),
+            self.UNWRITTEN + 300 * 1.25e-6,
+        )
+
+    def test_writes_split_by_ttl(self, rates):
+        self.assert_priced(
+            self.anthropic_usage(five_minute=100, one_hour=200),
+            self.UNWRITTEN + 100 * 1.25e-6 + 200 * 2e-6,
+        )
+
+    def test_writes_without_a_split_are_one_hour_writes(self, rates):
+        usage = {
+            "prompt_tokens": 1000,
+            "completion_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 600, "cache_write_tokens": 300},
+        }
+        self.assert_priced(usage, self.UNWRITTEN + 300 * 2e-6)
+
+    def test_compute_cost_takes_the_split_directly(self, rates):
+        cost = compute_cost(
+            self.MODEL,
+            prompt_tokens=1000,
+            completion_tokens=10,
+            cached_tokens=600,
+            cache_write_tokens=300,
+            cache_write_5m_tokens=100,
+        )
+        assert cost == pytest.approx(
+            self.UNWRITTEN + 100 * 1.25e-6 + 200 * 2e-6,
+            rel=1e-12,
+        )
+
+    def test_long_context_rates_of_both_ttls(self, rates):
+        rates["cache_creation_input_token_cost_above_200k_tokens"] = 2.5e-6
+        rates["cache_creation_input_token_cost_above_1hr_above_200k_tokens"] = 4e-6
+        cost = compute_cost(
+            self.MODEL,
+            prompt_tokens=300_000,
+            completion_tokens=0,
+            cache_write_tokens=300_000,
+            cache_write_5m_tokens=100_000,
+        )
+        assert cost == pytest.approx(
+            100_000 * 2.5e-6 + 200_000 * 4e-6,
+            rel=1e-12,
+        )
+
+    def test_priced_from_the_bundled_map(self):
+        """Claude Opus 4.8: $10/M for one-hour writes, $6.25/M for five-minute ones."""
+        usage = self.anthropic_usage(five_minute=100, one_hour=200)
+        assert compute_full_cost_from_usage(
+            "claude-4.8-opus@anthropic",
+            usage,
+        ) == pytest.approx(
+            100 * 5e-6 + 600 * 5e-7 + 100 * 6.25e-6 + 200 * 1e-5 + 10 * 2.5e-5,
+            rel=1e-12,
+        )
 
 
 class TestComputeFullCostFromUsage:

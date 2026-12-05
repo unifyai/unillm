@@ -162,36 +162,56 @@ def _get_cache_read_rate(
     return 0, None
 
 
-def _get_cache_write_rate(
+def _get_cache_write_rates(
     model_info: dict,
     prompt_tokens: int,
-) -> float | None:
-    """Return the cache-write prompt token rate, or None when none is priced.
+) -> tuple[float, float] | None:
+    """Return the cache-write rates for the five-minute and one-hour TTLs.
 
-    A zero rate counts as unpriced: the OpenRouter catalog writes 0 for a model
-    with no separate write price (DeepSeek, for one), whose writes are billed
-    as ordinary input.
+    LiteLLM keeps the five-minute rate as ``cache_creation_input_token_cost``
+    and, for a model that prices the one-hour TTL apart (Claude: 2x input
+    against 1.25x), the one-hour rate as
+    ``cache_creation_input_token_cost_above_1hr``. A model with no one-hour
+    rate charges its one write rate for either TTL.
+
+    None when no write price is set. A zero rate counts as unpriced: the
+    OpenRouter catalog writes 0 for a model with no separate write price
+    (DeepSeek, for one), whose writes are billed as ordinary input.
     """
 
     if not model_info.get("cache_creation_input_token_cost"):
         return None
-    rate, _ = _get_tiered_rate(
+    five_minute, _ = _get_tiered_rate(
         model_info,
         "cache_creation_input_token_cost",
         prompt_tokens,
     )
-    return rate
+    if not model_info.get("cache_creation_input_token_cost_above_1hr"):
+        return five_minute, five_minute
+    one_hour, _ = _get_tiered_rate(
+        model_info,
+        "cache_creation_input_token_cost_above_1hr",
+        prompt_tokens,
+    )
+    return five_minute, one_hour
 
 
-def _cache_token_counts(usage: Union[dict, object]) -> tuple[int, int]:
-    """Return the prompt tokens a provider reports as read from and written to cache.
+def _cache_token_counts(usage: Union[dict, object]) -> tuple[int, int, int]:
+    """Return the prompt tokens a provider reports as read from cache, written
+    to it, and written to it with the five-minute TTL.
 
-    Both counts are already inside ``prompt_tokens``. Reads arrive as
+    The counts are already inside ``prompt_tokens``, and the five-minute
+    writes inside the writes. Reads arrive as
     ``prompt_tokens_details.cached_tokens`` (OpenAI, OpenRouter, and Anthropic
     as LiteLLM maps it) or Anthropic's ``cache_read_input_tokens``. Writes
     arrive as ``prompt_tokens_details.cache_write_tokens`` (OpenRouter),
     ``prompt_tokens_details.cache_creation_tokens`` or
     ``cache_creation_input_tokens`` (Anthropic, as LiteLLM maps it).
+
+    Anthropic splits its writes by TTL, which LiteLLM maps to
+    ``prompt_tokens_details.cache_creation_token_details``. Writes reported
+    without that split are one-hour writes, the TTL of every breakpoint
+    unillm places, so only the five-minute count is returned.
     """
     read = _get_nested_attr(
         usage,
@@ -203,7 +223,13 @@ def _cache_token_counts(usage: Union[dict, object]) -> tuple[int, int]:
         or _get_nested_attr(usage, "prompt_tokens_details", "cache_creation_tokens")
         or _get_nested_attr(usage, "cache_creation_input_tokens")
     )
-    return read, write
+    write_5m = _get_nested_attr(
+        usage,
+        "prompt_tokens_details",
+        "cache_creation_token_details",
+        "ephemeral_5m_input_tokens",
+    )
+    return read, write, write_5m
 
 
 def _compute_text_token_cost(
@@ -212,6 +238,7 @@ def _compute_text_token_cost(
     completion_tokens: int,
     cached_tokens: int = 0,
     cache_write_tokens: int = 0,
+    cache_write_5m_tokens: int = 0,
 ) -> float:
     """Compute text token cost with tiered long-context pricing.
 
@@ -220,14 +247,17 @@ def _compute_text_token_cost(
     boundaries from the model_info keys automatically.
 
     Cache reads and writes are both part of ``prompt_tokens``. Reads are
-    billed at the cache-read rate. Writes are billed at the cache-write rate
-    when the model has one, and otherwise stay in the ordinary input.
+    billed at the cache-read rate. Writes are billed at the model's
+    cache-write rates (``_get_cache_write_rates``), ``cache_write_5m_tokens``
+    of them at the five-minute rate and the rest at the one-hour rate, and
+    stay in the ordinary input when the model has none.
     """
     cached_tokens = max(0, min(cached_tokens, prompt_tokens))
-    cache_write_rate = _get_cache_write_rate(model_info, prompt_tokens)
-    if cache_write_rate is None:
-        cache_write_tokens, cache_write_rate = 0, 0
+    cache_write_rates = _get_cache_write_rates(model_info, prompt_tokens)
+    if cache_write_rates is None:
+        cache_write_tokens, cache_write_rates = 0, (0, 0)
     cache_write_tokens = max(0, min(cache_write_tokens, prompt_tokens - cached_tokens))
+    cache_write_5m_tokens = max(0, min(cache_write_5m_tokens, cache_write_tokens))
     billable_input_tokens = prompt_tokens - cached_tokens - cache_write_tokens
 
     input_rate = model_info.get("input_cost_per_token", 0)
@@ -253,7 +283,11 @@ def _compute_text_token_cost(
         input_cost = billable_input_tokens * input_rate
 
     cache_read_cost = cached_tokens * cache_read_rate
-    cache_write_cost = cache_write_tokens * cache_write_rate
+    five_minute_rate, one_hour_rate = cache_write_rates
+    cache_write_cost = (
+        cache_write_5m_tokens * five_minute_rate
+        + (cache_write_tokens - cache_write_5m_tokens) * one_hour_rate
+    )
 
     output_cost = completion_tokens * output_rate_tier
 
@@ -266,6 +300,7 @@ def compute_cost(
     completion_tokens: int,
     cached_tokens: int = 0,
     cache_write_tokens: int = 0,
+    cache_write_5m_tokens: int = 0,
 ) -> float:
     """
     Compute the cost of an LLM request using LiteLLM's pricing data.
@@ -276,7 +311,10 @@ def compute_cost(
             included.
         completion_tokens: Number of output/completion tokens.
         cached_tokens: Prompt tokens read from the provider's cache.
-        cache_write_tokens: Prompt tokens written to the provider's cache.
+        cache_write_tokens: Prompt tokens written to the provider's cache,
+            priced at the one-hour write rate where the model has one.
+        cache_write_5m_tokens: Those of ``cache_write_tokens`` written with
+            the five-minute TTL, priced at the five-minute write rate.
 
     Returns:
         The cost in USD.
@@ -291,6 +329,7 @@ def compute_cost(
         completion_tokens,
         cached_tokens=cached_tokens,
         cache_write_tokens=cache_write_tokens,
+        cache_write_5m_tokens=cache_write_5m_tokens,
     )
 
 
@@ -339,7 +378,9 @@ def compute_cost_from_response(
     else:
         return None
 
-    cached_tokens, cache_write_tokens = _cache_token_counts(usage)
+    cached_tokens, cache_write_tokens, cache_write_5m_tokens = _cache_token_counts(
+        usage,
+    )
 
     if prompt_tokens == 0 and completion_tokens == 0:
         # Still allow OpenRouter zero-token responses with an explicit cost.
@@ -356,6 +397,7 @@ def compute_cost_from_response(
             completion_tokens,
             cached_tokens=cached_tokens,
             cache_write_tokens=cache_write_tokens,
+            cache_write_5m_tokens=cache_write_5m_tokens,
         )
     except ValueError:
         # The generation consumed tokens and the provider charged for it, so an
@@ -501,7 +543,9 @@ def compute_full_cost_from_usage(model: str, usage: Union[dict, object]) -> floa
         prompt_tokens = _get_nested_attr(usage, "input_tokens")
         completion_tokens = _get_nested_attr(usage, "output_tokens")
 
-    cached_tokens, cache_write_tokens = _cache_token_counts(usage)
+    cached_tokens, cache_write_tokens, cache_write_5m_tokens = _cache_token_counts(
+        usage,
+    )
 
     return _compute_text_token_cost(
         model_info,
@@ -509,4 +553,5 @@ def compute_full_cost_from_usage(model: str, usage: Union[dict, object]) -> floa
         completion_tokens,
         cached_tokens=cached_tokens,
         cache_write_tokens=cache_write_tokens,
+        cache_write_5m_tokens=cache_write_5m_tokens,
     )
