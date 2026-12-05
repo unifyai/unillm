@@ -310,38 +310,34 @@ def _bill_abandoned_call(
     llm_task.add_done_callback(bill)
 
 
-def _provider_cost_from_stream_usage(
-    accounting_model: str,
-    usage_info: object,
-) -> float | None:
-    """Price a stream's usage blob.
+def _stream_usage(built: Any, chunks: list) -> Any:
+    """The usage of a stream read to its end, as its unstreamed reply reports it.
 
-    Prefers OpenRouter's authoritative ``usage.cost`` when present; otherwise
-    prices tokens via LiteLLM / catalog fallback.
+    *built* is the usage LiteLLM's chunk builder assembles from the stream,
+    which the stream's final chunk carries and ``stream_chunk_builder``
+    returns. It keeps what only one chunk reported, such as the split of
+    Anthropic's cache writes by TTL, which arrives on ``message_start``
+    alone, but drops the keys outside LiteLLM's model, such as OpenRouter's
+    charged ``cost``. Those are put back from the last usage the provider
+    reported, which *chunks*, the stream wrapper's own record
+    (``CustomStreamWrapper.chunks``), keeps.
     """
-
-    from ..costs import (
-        compute_cost,
-        extract_openrouter_usage_cost,
+    reported = next(
+        (
+            chunk.usage
+            for chunk in reversed(chunks)
+            if getattr(chunk, "usage", None) is not None
+        ),
+        None,
     )
-
-    prompt_tokens = getattr(usage_info, "prompt_tokens", 0) or 0
-    completion_tokens = getattr(usage_info, "completion_tokens", 0) or 0
-    if isinstance(usage_info, dict):
-        prompt_tokens = usage_info.get("prompt_tokens", 0) or 0
-        completion_tokens = usage_info.get("completion_tokens", 0) or 0
-
-    reported = extract_openrouter_usage_cost(usage_info)
-    if reported is not None:
-        return reported
-
-    if prompt_tokens <= 0 and completion_tokens <= 0:
-        return None
-
-    try:
-        return compute_cost(accounting_model, prompt_tokens, completion_tokens)
-    except ValueError:
-        return None
+    if reported is None:
+        return built
+    dropped = {
+        key: getattr(reported, key)
+        for key in reported.model_dump()
+        if getattr(built, key, None) is None and getattr(reported, key) is not None
+    }
+    return built.model_copy(update=dropped)
 
 
 def _canonical_model_for_accounting(model: str | None) -> str:
@@ -471,28 +467,18 @@ def _completion_from_stream(chunks: list, parsed: list) -> Any:
     """Assemble a stream read to its end into the reply an unstreamed call returns.
 
     *chunks* is the stream wrapper's own record (``CustomStreamWrapper.chunks``)
-    rather than what iteration yielded: it keeps the provider's usage chunk,
-    which iteration replaces with usage rebuilt from token counts. *parsed*
-    is every chunk the provider's parser yielded (``_record_parsed_chunks``).
+    rather than what iteration yielded: it keeps the usage each chunk of the
+    provider reported, which iteration strips. *parsed* is every chunk the
+    provider's parser yielded (``_record_parsed_chunks``).
 
-    ``stream_chunk_builder`` assembles content, tool calls and
-    ``reasoning_content``. What it drops is put back: the usage the provider
-    last reported, parsed as an unstreamed reply's is (OpenRouter's charged
-    ``cost``, cache read and write tokens, reasoning tokens), and the message
-    keys outside LiteLLM's model, under ``provider_specific_fields`` as for
-    an unstreamed reply.
+    ``stream_chunk_builder`` assembles content, tool calls,
+    ``reasoning_content`` and usage. What it drops is put back: the usage
+    keys outside LiteLLM's model, such as OpenRouter's charged ``cost``
+    (``_stream_usage``), and the message keys outside LiteLLM's model, under
+    ``provider_specific_fields`` as for an unstreamed reply.
     """
     completion = litellm.stream_chunk_builder(chunks)
-    usage = next(
-        (
-            chunk.usage
-            for chunk in reversed(chunks)
-            if getattr(chunk, "usage", None) is not None
-        ),
-        None,
-    )
-    if usage is not None:
-        completion.usage = usage
+    completion.usage = _stream_usage(completion.usage, chunks)
     fields = _streamed_message_fields(parsed)
     if fields:
         message = completion.choices[0].message
@@ -1874,9 +1860,10 @@ class Unify(_UniClient):
             raise
         finally:
             if usage_info is not None:
-                provider_cost = _provider_cost_from_stream_usage(
+                usage_info = _stream_usage(usage_info, chat_completion.chunks)
+                provider_cost = compute_cost_from_response(
                     accounting_model,
-                    usage_info,
+                    {"usage": usage_info},
                 )
 
             # Emit LLM event (after streaming completes)
@@ -2423,9 +2410,10 @@ class AsyncUnify(_UniClient):
                 pass
 
             if usage_info is not None:
-                provider_cost = _provider_cost_from_stream_usage(
+                usage_info = _stream_usage(usage_info, async_stream.chunks)
+                provider_cost = compute_cost_from_response(
                     accounting_model,
-                    usage_info,
+                    {"usage": usage_info},
                 )
 
             # Emit LLM event (after streaming completes)

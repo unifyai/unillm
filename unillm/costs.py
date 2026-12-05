@@ -340,9 +340,8 @@ def compute_cost_from_response(
     """
     Compute cost from a ChatCompletion response object.
 
-    For OpenRouter transports, prefers the authoritative ``usage.cost`` field
-    when present. Otherwise extracts token usage and prices via LiteLLM /
-    catalog fallback.
+    Prices the response's ``usage`` with ``compute_full_cost_from_usage``, so
+    an OpenRouter transport's charged ``usage.cost`` wins where present.
 
     Args:
         model: The model identifier.
@@ -351,54 +350,23 @@ def compute_cost_from_response(
     Returns:
         The cost in USD, or None if usage information is unavailable.
     """
-    # Extract usage from response
-    if hasattr(response, "usage"):
-        usage = response.usage
-        if usage is None:
-            return None
-    elif isinstance(response, dict):
-        usage = response.get("usage", {})
-        if not usage:
-            return None
+    if isinstance(response, dict):
+        usage = response.get("usage")
     else:
+        usage = getattr(response, "usage", None)
+    if not usage:
         return None
 
-    # OpenRouter reports the true charged USD amount on usage.cost.
-    if _is_openrouter_model(model):
-        reported = extract_openrouter_usage_cost(usage)
-        if reported is not None:
-            return reported
-
-    if hasattr(usage, "prompt_tokens"):
-        prompt_tokens = usage.prompt_tokens or 0
-        completion_tokens = usage.completion_tokens or 0
-    elif isinstance(usage, dict):
-        prompt_tokens = usage.get("prompt_tokens", 0) or 0
-        completion_tokens = usage.get("completion_tokens", 0) or 0
-    else:
-        return None
-
-    cached_tokens, cache_write_tokens, cache_write_5m_tokens = _cache_token_counts(
-        usage,
+    prompt_tokens = _get_nested_attr(usage, "prompt_tokens")
+    completion_tokens = _get_nested_attr(usage, "completion_tokens")
+    charged = (
+        _is_openrouter_model(model) and extract_openrouter_usage_cost(usage) is not None
     )
-
-    if prompt_tokens == 0 and completion_tokens == 0:
-        # Still allow OpenRouter zero-token responses with an explicit cost.
-        if _is_openrouter_model(model):
-            reported = extract_openrouter_usage_cost(usage)
-            if reported is not None:
-                return reported
+    if prompt_tokens == 0 and completion_tokens == 0 and not charged:
         return None
 
     try:
-        return compute_cost(
-            model,
-            prompt_tokens,
-            completion_tokens,
-            cached_tokens=cached_tokens,
-            cache_write_tokens=cache_write_tokens,
-            cache_write_5m_tokens=cache_write_5m_tokens,
-        )
+        return compute_full_cost_from_usage(model, usage)
     except ValueError:
         # The generation consumed tokens and the provider charged for it, so an
         # absent price is a gap in accounting rather than a free call. Callers
