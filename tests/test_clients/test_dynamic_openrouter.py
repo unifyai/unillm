@@ -44,6 +44,25 @@ def test_extract_openrouter_usage_cost_from_object_and_dict() -> None:
     assert extract_openrouter_usage_cost(SimpleNamespace(prompt_tokens=10)) is None
 
 
+def test_extract_openrouter_usage_cost_adds_the_upstream_inference_on_a_byok_key() -> (
+    None
+):
+    byok = SimpleNamespace(
+        cost=0,
+        is_byok=True,
+        cost_details={"upstream_inference_cost": 3.3e-06},
+    )
+    assert extract_openrouter_usage_cost(byok) == 3.3e-06
+    assert extract_openrouter_usage_cost({"cost": 0, "is_byok": True}) is None
+    # A generation OpenRouter served itself is charged once, whatever else it reports.
+    served = {
+        "cost": 0.01,
+        "is_byok": False,
+        "cost_details": {"upstream_inference_cost": 0.01},
+    }
+    assert extract_openrouter_usage_cost(served) == 0.01
+
+
 def test_compute_cost_from_response_prefers_openrouter_usage_cost() -> None:
     response = SimpleNamespace(
         usage=SimpleNamespace(

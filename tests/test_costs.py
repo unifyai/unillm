@@ -132,6 +132,29 @@ class TestCostPrefersReportedCharge:
             == 0.001234
         )
 
+    def test_a_bring_your_own_key_generation_costs_its_upstream_inference_too(self):
+        """On a BYOK key ``usage.cost`` is OpenRouter's fee alone, often nothing,
+        while the provider bills the caller's own key for the inference."""
+        usage = {
+            "prompt_tokens": 13,
+            "completion_tokens": 4,
+            "cost": 0,
+            "is_byok": True,
+            "cost_details": {"upstream_inference_cost": 3.3e-06},
+        }
+        with_fee = {**usage, "cost": 1e-06}
+        model = "openrouter/openai/gpt-5.5"
+        assert compute_full_cost_from_usage(model, usage) == 3.3e-06
+        assert compute_full_cost_from_usage(model, with_fee) == pytest.approx(4.3e-06)
+
+    def test_a_bring_your_own_key_generation_with_no_upstream_figure_is_priced(self):
+        """The fee alone never passes for the whole: the price map costs it."""
+        tokens = {"prompt_tokens": 1000, "completion_tokens": 500}
+        byok = {**tokens, "cost": 0, "is_byok": True}
+        model = "openrouter/openai/gpt-5.5"
+        priced = compute_full_cost_from_usage(model, tokens)
+        assert compute_full_cost_from_usage(model, byok) == priced > 0
+
     def test_reported_cost_wins_over_the_price_map(self):
         """A reported charge is authoritative even when the map disagrees."""
         recomputed = compute_full_cost_from_usage(

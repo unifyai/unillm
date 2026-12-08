@@ -36,22 +36,44 @@ def _is_openrouter_model(model: str) -> bool:
 
 
 def extract_openrouter_usage_cost(usage: Union[dict, object, None]) -> Optional[float]:
-    """Return OpenRouter's authoritative ``usage.cost`` (USD) when present."""
+    """Return what an OpenRouter generation cost (USD), from OpenRouter's own reporting, when it says.
+
+    ``usage.cost`` is what OpenRouter charged its own account. On a
+    bring-your-own-key request (``usage.is_byok``) that is only OpenRouter's fee,
+    often nothing, while the provider bills the caller's own key for the
+    inference, which OpenRouter reports as
+    ``usage.cost_details.upstream_inference_cost``, so the generation cost the
+    two together. A bring-your-own-key request that reports no upstream figure
+    returns ``None``, so that the price map costs it rather than the fee alone
+    passing for the whole.
+    """
 
     if usage is None:
         return None
-    cost = _get_nested_attr(usage, "cost", default=None)
-    if cost is None and isinstance(usage, dict):
-        cost = usage.get("cost")
-    if cost is None:
+    cost = _usd(_get_nested_attr(usage, "cost", default=None))
+    if cost is None or not _get_nested_attr(usage, "is_byok", default=False):
+        return cost
+    upstream = _usd(
+        _get_nested_attr(
+            usage,
+            "cost_details",
+            "upstream_inference_cost",
+            default=None,
+        ),
+    )
+    return None if upstream is None else cost + upstream
+
+
+def _usd(value: object) -> Optional[float]:
+    """A reported amount as a float, or ``None`` when it is missing, unreadable or negative."""
+
+    if value is None:
         return None
     try:
-        value = float(cost)
+        amount = float(value)
     except (TypeError, ValueError):
         return None
-    if value < 0:
-        return None
-    return value
+    return amount if amount >= 0 else None
 
 
 def _get_model_info(model: str) -> dict:
@@ -443,8 +465,10 @@ def compute_full_cost_from_usage(model: str, usage: Union[dict, object]) -> floa
     Supports both standard chat completion usage (prompt_tokens, completion_tokens)
     and Realtime API usage (input_token_details.audio_tokens, etc.).
 
-    For OpenRouter, ``usage.cost`` is what was actually charged and is preferred
-    over anything derived from the price map. This is the figure users are billed,
+    For OpenRouter, what it reports the generation cost (``usage.cost``, with the
+    upstream inference on a bring-your-own-key request, as
+    :func:`extract_openrouter_usage_cost` reads it) is preferred over anything
+    derived from the price map. This is the figure users are billed,
     so reconstructing it leaves them paying an estimate: the map is missing cache
     rates for some models, carries no cache-creation rate at all, and goes stale
     whenever a provider reprices. Reading the charge instead makes every discount
